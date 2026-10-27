@@ -12,7 +12,7 @@
 **为什么值得用**
 
 - **覆盖广**：AI 原生通用搜索引擎，索引全球千亿级网页，支持多语言搜索
-- **质量高**：实时返回高相关、高权威、高时效的结果；每条结果自带 `rerank_score`（0～3）、`authority`（0～4）和发布时间，便于二次筛选
+- **质量高**：实时返回高相关、高权威、高时效的结果；每条结果自带 `rerank_score`（0～3）、`authority`（0～4）和发布日期（日粒度），便于二次筛选
 - **抗污染**：对 SEO 作弊、GEO 操纵与低质 AIGC 有专门的识别过滤机制，更倾向权威可信来源
 - **接入成本低**：以 stdio 方式运行，进程由客户端拉起、不占端口；API Key 走环境变量 `DEEPSEEK_API_KEY`，不写进代码；两个工具直连 DeepSeek，无中间状态与缓存，Search 与 Fetch 均为只读请求
 
@@ -64,6 +64,8 @@ cd deepseek-scout-mcp && pip install -e .
 | `localization` | string | 否 | `""` | 用于优先返回本地化搜索结果的 IP 地址 |
 | `need_content` | boolean | 否 | `false` | 是否在 `content` 中返回网页正文 |
 
+> 返回体随 `count` 线性增长，`need_content: true` 还会为每条结果额外带上整篇正文。实测 `count: 10`、`need_content: false` 的 JSON 已约 11 KB，部分客户端会把它落盘成文件而无法直接内联。喂给模型时建议按需调小 `count`，只在确实需要正文时才开 `need_content`。
+
 返回 `results` 数组，每项字段：
 
 | 字段 | 类型 | 说明 |
@@ -76,7 +78,7 @@ cd deepseek-scout-mcp && pip install -e .
 | `content` | string | 网页正文，`need_content` 为 `false` 时为空字符串 |
 | `site_name` | string \| null | 站点名称 |
 | `site_icon` | string \| null | 站点图标 URL |
-| `date` | string \| null | 发布时间，UTC 的 RFC 3339 格式 |
+| `date` | string \| null | 发布日期，**日粒度**：按北京时间切日，以当天 00:00（UTC+8）对应的 UTC 零点表示，如 `2026-10-26T16:00:00+00:00` 即北京时间 10-27。同一自然日内不同时刻发布的文章返回相同值，**不能**用来判断小时级新旧 |
 | `authority` | integer | 网页权威性，0～4（`-1` 表示未知），≥3 为极权威结果 |
 
 搜索正常结束但没有匹配结果时返回空数组。
@@ -90,6 +92,8 @@ cd deepseek-scout-mcp && pip install -e .
 | `url` | string | 是 | 网页地址，长度 ≤ 8192，必须为含 host 的 HTTP/HTTPS URL，且不携带用户名或密码 |
 
 返回 `title`（缺失时为空字符串）与 `content`（Markdown 正文）。抓取结果受目标站点可用性与访问策略影响。
+
+> 实测部分中文门户的 App 内嵌页与动态渲染页抓不到正文：例如 `toutiao.com` 的文章页会返回 `failed to fetch URL`（对应下文 404）。这类失败重试通常无效，可以退回搜索结果里的 `summary`，或换用该内容在原始站点上的页面。这与 API Key、参数无关，属目标站点侧的访问策略。
 
 ## 搜索语法
 
@@ -195,6 +199,18 @@ async with MCPAdapter(target=client) as adapter:
 ```
 
 该规避属于客户端侧设置，**没法写进 MCP 客户端的 JSON 配置**，只能在代码里改；若魔搭网关后续支持新版协议，此问题会自动消失。
+
+## 安全与信任
+
+下面每条都能在本仓库代码里直接核对，主要位于 `src/deepseek_scout_mcp/server.py`：
+
+- **不开放网络端口**：只以 stdio 运行（`mcp.run(transport="stdio")`），由 MCP 客户端拉起子进程通信，不监听任何本地端口，没有 HTTP 入口。
+- **API Key 不经过工具参数**：`_headers()` 在每次发请求时从环境变量 `DEEPSEEK_API_KEY` 读取，tools 的入参里没有 Key 字段——模型既读不到也传不进 Key；代码不写日志、不落盘。
+- **本包只访问一个域名**：仅调用 `https://api.deepseek.com` 的 `/v1/tools/search` 与 `/v1/tools/fetch` 两个只读接口，代码内没有遥测、埋点或版本检查（依赖库自身的网络行为以其文档为准）。
+- **`url` 由 DeepSeek 侧抓取**：`deepseek_fetch` 只是把 URL 转发给 API，本机不会自行发起请求，所以不存在借本包做 SSRF 打到你内网或 localhost 的路径。
+- **无状态**：不建缓存、不写本地数据库，进程退出后不留数据。
+- **依赖面小**：运行时依赖只有 `fastmcp` 与 `requests`（见 `pyproject.toml`），许可为 MIT。
+- **数据流向需知**：`query`、`ori_question`、`localization` 和待抓取的 URL 都会发送给 DeepSeek 服务端，适用其公开的服务条款与隐私政策，接口细节见[官方文档](https://api-docs.deepseek.com/zh-cn/guides/search)。敏感内容请勿用于搜索或抓取。
 
 ## 相关链接
 
